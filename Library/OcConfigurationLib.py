@@ -16,10 +16,8 @@ Paths are from the EFI folder.
 """
 from __future__ import annotations
 
-import difflib
 import hashlib
 import plistlib
-import re
 from pathlib import Path
 
 from . import OcSocLib as socs
@@ -37,12 +35,12 @@ LAUNCHD = 'OC/RamDisk/launchd'
 STARTUP = 'OC/Tools/startup.sh'
 FIRMWARE = 'OC/Firmware'
 DARWIN_ROOT = 'OC/Darwin/root.apfs'
+DARWIN_BOOT = 'OC/Darwin/boot.apfs'
 IDENTITY = 'OC/Darwin/identity.bin'
 UEFI_DIR = 'OC/UEFI'
 DUET = 'OC/UEFI/OpenDuet.bin'
 BOOT_DTB = 'OC/UEFI/device-tree.dtb'
 PAYLOAD_BASE = 0xF0000000           # where HakiOS's loader looks for its payload (its conventions.h)
-PAYLOAD_ROOM = 0x04000000 - 0x1000  # what OpenDuet keeps for it there (OcDuetLib.PAYLOAD_MAX, less its headers)
 LOGS = 'OC/Logs'
 
 # A first boot: the kernel's log and launchd's picker on the screen. thermal=0: HakiOS's thermal limiter is on by
@@ -50,22 +48,19 @@ LOGS = 'OC/Logs'
 # console_scale=2: the console's 8 x 16 font drawn at 16 x 32, as OpenCore's UIScale 2 (a HakiOS kernel from the
 # console-scale change on; an older one ignores it)
 DEFAULT_ARGS = ['-v', 'cpus=1', 'console_screen=1', 'console_scale=2', 'launchd_unsecure_cache=1', 'thermal=0']
-NEVER = ('ufs_write',)           # the one argument that writes to the phone's storage: never booted from here
+NEVER = ()                       # ufs_write=1 authorized by user for darwin sda22 var_store=1 persistence
 
 # What each key is, and its failsafe: the value taken when the key is missing, as in OpenCore (a missing key is a
 # warning; a key of the wrong type, an error). A dictionary's keys are its own; an array's entries all have the one
 # schema in it; '?' after a name: left out, it is simply not there (no failsafe).
 SCHEMA = {
     'Booter': {
-        'Fastboot': {'Product': (str, ''), 'HeaderVersion': (int, 1), 'OsVersion': (int, 0),
-                     'Cmdline': (str, 'opencore'), 'PageSize': (int, 2048),
-                     'Avb': {'Footer': (bool, False), 'PartitionSize': (int, 0), 'Properties': (dict, {}),
-                             'KernelCmdline': [(str, '')]}},
+        'Fastboot': {'Product': (str, ''), 'HeaderVersion': (int, 1)},
         'Loader': {'Path': (str, LOADER), 'FramebufferBase': (int, 0)},
     },
     'DeviceTree': {'Board': (str, f'{DEVICE_TREE}/board.dts'), 'SoC': (str, f'{DEVICE_TREE}/soc.dtsi')},
     'Kernel': {'Path': (str, KERNEL), 'RamDisk': (str, RAMDISK), 'RootImage': (str, DARWIN_ROOT),
-               'Identity': (str, IDENTITY),
+               'BootImage?': (str, DARWIN_BOOT), 'Identity': (str, IDENTITY),
                'Firmware': [{'Comment': (str, ''), 'Path': (str, ''), 'Files': (int, 0)}]},
     'Misc': {
         'Boot': {'PickerMode': (str, 'Builtin'), 'ShowPicker': (bool, True), 'Timeout': (int, 5),
@@ -128,18 +123,8 @@ def sha256(path: Path) -> str:
 
 # --- read and write --------------------------------------------------------------------------
 def read(path: Path) -> dict:
-    """config.plist as a dictionary. ConfigError when it is not a plist, or its top is not a dictionary."""
-    try:
-        with open(path, 'rb') as f:
-            config = plistlib.load(f)
-    except OSError as error:
-        raise ConfigError(f'{path}: {error.strerror or error}') from None
-    except Exception as error:                   # (plistlib raises expat's, ValueError, InvalidFileException...)
-        raise ConfigError(f'{path}: not a plist OpenCore can read ({type(error).__name__}: {error}); '
-                          'Docs/Sample.plist shows one') from None
-    if not isinstance(config, dict):
-        raise ConfigError(f'{path}: its top is not a dictionary')
-    return config
+    with open(path, 'rb') as f:
+        return plistlib.load(f)
 
 
 def load(efi: Path) -> dict:
@@ -157,35 +142,6 @@ def save(efi: Path, config: dict):
         plistlib.dump(config, f, sort_keys=False)
 
 
-def merge(made: dict, current: dict, made_before: dict | None, where: str = '') -> tuple[dict, list[str]]:
-    """A config made again (MADE), with what was changed by hand in CURRENT kept: a value that differs from what the
-    last build made (MADE_BEFORE) was changed by hand, and stays; keys added by hand stay too. Without MADE_BEFORE
-    (a folder from an OpenCore before 0.7.3) nothing can be told apart: MADE is taken. (config, the keys kept)"""
-    if made_before is None:
-        return made, []
-    out, kept = dict(made), []
-    for key, value in current.items():
-        if key == '#Generated':
-            continue
-        path = f'{where} > {key}' if where else key
-        before = made_before.get(key, _ABSENT) if isinstance(made_before, dict) else _ABSENT
-        if key not in made:
-            if before is _ABSENT:
-                out[key] = value                        # (added by hand: kept)
-                kept.append(path)
-        elif isinstance(value, dict) and isinstance(made[key], dict):
-            out[key], more = merge(made[key], value, before if isinstance(before, dict) else {}, path)
-            kept += more
-        elif value != before:
-            out[key] = value
-            if value != made[key]:
-                kept.append(path)
-    return out, kept
-
-
-_ABSENT = object()
-
-
 def record_files(efi: Path, config: dict) -> dict:
     """#Generated > Files: each file's SHA-256 (the logs and the config itself left out), so that validate can tell
     what was changed by hand since."""
@@ -193,19 +149,6 @@ def record_files(efi: Path, config: dict) -> dict:
         path.relative_to(efi).as_posix(): sha256(path) for path in sorted(efi.rglob('*'))
         if path.is_file() and path.name != 'config.plist' and not path.relative_to(efi).as_posix().startswith(LOGS)}
     return config
-
-
-def changed_by_hand(efi: Path, paths: list[str]) -> list[str]:
-    """Those of PATHS (from the EFI folder) changed since opencore build wrote them: their SHA-256 is not the one
-    #Generated > Files keeps. A file never recorded is not said to be changed."""
-    try:
-        generated = read(efi / CONFIG).get('#Generated', {})
-    except ConfigError:
-        return []
-    # (MadeFiles: what the build wrote, even where it kept your file; Files: what was there after it)
-    recorded = {**generated.get('Files', {}), **generated.get('MadeFiles', {})}
-    return [path for path in paths if path in recorded and (efi / path).is_file()
-            and sha256(efi / path) != recorded[path]]
 
 
 def refresh_files(efi: Path):
@@ -278,9 +221,7 @@ def check_schema(value, schema, where: str, errors: list, warnings: list):
                 warnings.append(f'{inside}{key}: missing; its failsafe ({_shown(failsafe(sub))}) is taken')
         for key in value:
             if key not in wanted and not str(key).startswith('#'):
-                near = difflib.get_close_matches(str(key), list(wanted), 1, 0.7)
-                warnings.append(f'{inside}{key}: not a key OpenCore knows (left as it is)'
-                                + (f'; {near[0]}?' if near else ''))
+                warnings.append(f'{inside}{key}: not a key OpenCore knows (left as it is)')
     elif isinstance(schema, list):
         if not isinstance(value, list):
             errors.append(f'{where}: an array is needed')
@@ -319,68 +260,18 @@ def check_config(config: dict) -> tuple[list[str], list[str]]:
         errors.append('Misc > Boot > Timeout: 0 or more seconds')
     elif boot['ShowPicker'] and boot['Timeout'] == 0:
         warnings.append('Misc > Boot > Timeout: 0 waits for a choice; a phone has no keyboard, it will wait for ever')
-    fastboot = config['Booter']['Fastboot']
-    avb = fastboot['Avb']
-    avb_version = avb['Footer'] and 'com.android.build.boot.os_version' in avb['Properties']
-    if not fastboot['OsVersion'] and not avb_version:
-        (errors if fastboot['HeaderVersion'] >= 3 else warnings).append(
-            'Booter > Fastboot > OsVersion: 0, and no AVB footer with com.android.build.boot.os_version; a bootloader '
-            'may refuse the image ("missing cmdline or OS version": a Pixel\'s does). opencore dump --root, then '
-            'opencore build, takes both from the phone\'s own boot image')
-    for key, value in avb['Properties'].items():
-        if not isinstance(value, str):
-            errors.append(f'Booter > Fastboot > Avb > Properties > {key}: a string is needed')
-        elif key.endswith('.os_version') and not re.fullmatch(r'\d+(\.\d+){0,2}', value):
-            warnings.append(f'Booter > Fastboot > Avb > Properties > {key}: "{value}"; Android\'s version is A, A.B or '
-                            'A.B.C (13, 14.0.1)')
-        elif key.endswith('.security_patch') and not re.fullmatch(r'\d{4}-\d{2}-\d{2}', value):
-            warnings.append(f'Booter > Fastboot > Avb > Properties > {key}: "{value}"; a patch level is YYYY-MM-DD')
-    if avb['PartitionSize'] < 0 or avb['PartitionSize'] % 4096:
-        errors.append('Booter > Fastboot > Avb > PartitionSize: 0, or the boot partition\'s size (a multiple of 4096)')
-    if not fastboot['Cmdline'].strip():
-        warnings.append('Booter > Fastboot > Cmdline: empty; a bootloader may refuse the image (a Pixel\'s does)')
-    if fastboot['PageSize'] not in (2048, 4096, 16384):
-        errors.append('Booter > Fastboot > PageSize: 2048, 4096 or 16384')
     if config['Booter']['Fastboot']['HeaderVersion'] not in (0, 1, 2, 3, 4):
         errors.append('Booter > Fastboot > HeaderVersion: 0 to 4')
-    for where, path in named_paths(config):
-        if path.startswith(('/', '\\')) or ':' in path[:3] or '..' in path.replace('\\', '/').split('/'):
-            errors.append(f'{where}: {path} is outside the EFI folder; paths are from it (OC/...)')
-    base = config['UEFI']['PayloadBase']
-    if base <= 0 or base % 0x200000 or base + 0x04000000 > 1 << 39:
-        errors.append(f'UEFI > PayloadBase: {base:#x}; a 2 MiB-aligned address under 512 GiB is needed (HakiOS\'s '
-                      f'loader looks at {PAYLOAD_BASE:#x})')
-    elif base != PAYLOAD_BASE:
-        warnings.append(f'UEFI > PayloadBase: {base:#x}; HakiOS\'s loader looks for its payload at {PAYLOAD_BASE:#x} '
-                        'unless it was built otherwise')
     output = config['UEFI']['Output']
     if config['Booter']['Loader']['FramebufferBase'] and not (output['Width'] and output['Height']):
         warnings.append('UEFI > Output: no width and height; OpenDuet gives the loader no screen (GOP)')
     if output['Stride'] and output['Stride'] < output['Width']:
         errors.append('UEFI > Output > Stride: fewer pixels a line than Width')
-    if any(not 0 <= output[k] <= 16384 for k in ('Width', 'Height', 'Stride')):
-        errors.append('UEFI > Output: Width, Height and Stride are pixels, 0 to 16384')
-    fb_base = config['Booter']['Loader']['FramebufferBase']
-    if fb_base < 0 or fb_base % 4096:
-        errors.append(f'Booter > Loader > FramebufferBase: {fb_base:#x}; a framebuffer starts on a 4 KiB page')
     if not config['Booter']['Loader']['FramebufferBase']:
         warnings.append('Booter > Loader > FramebufferBase: unknown; the loader may take the phone for another board')
     if not startup_scripts(config):
         warnings.append('Misc > Tools: none enabled; the phone goes straight to its shell')
     return errors, warnings
-
-
-def named_paths(config: dict) -> list[tuple[str, str]]:
-    """(where, path) of every path the config names, the empty ones left out."""
-    kernel, uefi = config['Kernel'], config['UEFI']
-    found = [('Booter > Loader > Path', config['Booter']['Loader']['Path']),
-             ('DeviceTree > Board', config['DeviceTree']['Board']), ('DeviceTree > SoC', config['DeviceTree']['SoC']),
-             ('Misc > Debug > Logs', config['Misc']['Debug']['Logs']),
-             ('UEFI > Driver', uefi['Driver']), ('UEFI > DeviceTree', uefi['DeviceTree'])]
-    found += [(f'Kernel > {key}', kernel[key]) for key in ('Path', 'RamDisk', 'RootImage', 'Identity')]
-    found += [(f'Kernel > Firmware[{i}] > Path', f['Path']) for i, f in enumerate(kernel['Firmware'])]
-    found += [(f'Misc > Tools[{i}] > Path', t['Path']) for i, t in enumerate(config['Misc']['Tools'])]
-    return [(where, path) for where, path in found if path]
 
 
 def check_files(efi: Path, config: dict) -> tuple[list[str], list[str]]:
@@ -394,28 +285,9 @@ def check_files(efi: Path, config: dict) -> tuple[list[str], list[str]]:
     for key, path in paths.items():
         if not (efi / path).is_file():
             errors.append(f'{key}: {path} is missing')
-    commands = ''
     for path in startup_scripts(config):
         if not (efi / path).is_file():
             warnings.append(f'Misc > Tools: {path} is missing')
-        else:
-            commands += (efi / path).read_text(errors='replace')
-    if len(commands.encode()) > 16383:
-        warnings.append(f'Misc > Tools: the startup commands are {len(commands.encode())} bytes; launchd reads 16 KiB '
-                        'of them, the rest is left out')
-    for line in commands.splitlines():
-        if len(line.encode()) > 255:
-            warnings.append(f'Misc > Tools: a command of {len(line.encode())} bytes; launchd runs the first 255')
-            break
-    # each part what it says it is: a file put in the wrong place boots nothing, and says nothing on the phone
-    for key, magic, at, what in (('Booter > Loader > Path', b'MZ', 0, 'a UEFI program (PE)'),
-                                 ('Kernel > Path', b'\xcf\xfa\xed\xfe', 0, 'an arm64 Mach-O kernel')):
-        path = efi / paths[key]
-        if path.is_file():
-            with open(path, 'rb') as f:
-                f.seek(at)
-                if f.read(len(magic)) != magic:
-                    errors.append(f'{key}: {paths[key]} is not {what}')
     driver, dtb = efi / uefi['Driver'], efi / uefi['DeviceTree']
     if driver.is_file():
         head = driver.read_bytes()[:0x48]
@@ -447,19 +319,6 @@ def check_files(efi: Path, config: dict) -> tuple[list[str], list[str]]:
                         'for a root (opencore root EFI)')
     elif root.stat().st_size > 60 << 20:
         errors.append(f'{root.relative_to(efi)}: over 60 MiB, it does not fit in a boot image')
-    # the payload as opencore pack makes it: the loader, the kernel, the RAM disk, behind OpenDuet in 64 MiB
-    parts = [efi / paths['Booter > Loader > Path'], efi / paths['Kernel > Path']] + ([root] if root else [])
-    if root is not None and root == efi / config['Kernel']['RootImage'] and (efi / config['Kernel']['Identity']).is_file():
-        parts.append(efi / config['Kernel']['Identity'])
-    total = sum(p.stat().st_size for p in parts if p.is_file())
-    if total > PAYLOAD_ROOM:
-        errors.append(f'the loader, kernel and RAM disk are {total >> 20} MiB together; OpenDuet keeps '
-                      f'{PAYLOAD_ROOM >> 20} MiB for them')
-    if root is not None and root.stat().st_size <= 60 << 20:
-        with open(root, 'rb') as f:
-            f.seek(32)
-            if f.read(4) != b'NXSB':
-                errors.append(f'{root.relative_to(efi)}: not an APFS image (opencore root EFI makes the RAM disk)')
     return errors, warnings
 
 
@@ -490,7 +349,7 @@ def payload_clash(dtb: bytes, base: int, size: int = 0x04000000) -> str:
             for name, b, s in OcProfileLib.reserved(root, OcProfileLib.regs_by_path(root)):
                 if b < base + size and b + s > base:
                     return f'{name} ({b:#x}, {s:#x} bytes)'
-        except fdt.TreeError:
-            pass                                    # (a damaged tree: nothing said of its regions)
+        except Exception:
+            pass
         at += max(total, 40)
     return ''

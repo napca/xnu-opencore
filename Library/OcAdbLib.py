@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -70,15 +69,13 @@ class Device:
                                   timeout=timeout)
         except subprocess.TimeoutExpired:
             return 124, ''
-        except OSError as error:                 # (the tool gone, or not a program this system runs)
-            return 127, f'{tool}: {error.strerror or error}'
         return done.returncode, done.stdout + done.stderr
 
     def raw(self, args: list[str], timeout: int = 600) -> bytes:
         """adb's output as bytes (exec-out: no line ending conversion)."""
         try:
             done = subprocess.run(self._args('adb', args), capture_output=True, timeout=timeout)
-        except (subprocess.TimeoutExpired, OSError):
+        except subprocess.TimeoutExpired:
             return b''
         return done.stdout if done.returncode == 0 else b''
 
@@ -95,14 +92,10 @@ class Device:
         return out
 
     def has_root(self) -> bool:
-        return 'uid=0' in self.su('id', 40)
-
-    def su(self, command: str, timeout: int = 30) -> str:
-        """COMMAND run as root, quoted whole for the phone's shell (a quote or a space in it stays inside su -c)."""
-        return self.shell(f'su -c {shlex.quote(command)}', timeout)
+        return 'uid=0' in self.shell("su -c 'id'", 40)
 
     def su_bytes(self, command: str, timeout: int = 900) -> bytes:
-        return self.raw(['exec-out', f'su -c {shlex.quote(command)}'], timeout)
+        return self.raw(['exec-out', f"su -c '{command}'"], timeout)
 
     def pull(self, remote: str, local: Path, timeout: int = 1800) -> bool:
         local.parent.mkdir(parents=True, exist_ok=True)
@@ -116,24 +109,27 @@ class Device:
         return ''
 
     def state(self) -> str:
-        """android, recovery, unauthorized, fastboot, fastbootd, loader (HakiOS's own), noperm, many (more than one
-        phone and no serial given) or absent."""
+        """android, recovery, unauthorized, fastboot, fastbootd, loader (HakiOS's own), noperm or absent."""
+        # "adb -s SERIAL devices" still lists every phone: keep only this one's line, or another phone in
+        # Android (a Pixel beside the beryllium) would hide this one being in fastboot.
         listed = self.run('adb', ['devices'])[1] if self.has('adb') else ''
-        if 'no permissions' in listed:
+        adb = [line.split('\t') for line in listed.splitlines() if len(line.split('\t')) == 2]
+        if self.serial:
+            adb = [parts for parts in adb if parts[0].strip() == self.serial]
+        if any('no permissions' in parts[1] for parts in adb):
             return 'noperm'
-        rows = [line.split('\t') for line in listed.splitlines()[1:]]
-        rows = [r for r in rows if len(r) == 2 and (not self.serial or r[0].strip() == self.serial)]
-        fastboot = self.run('fastboot', ['devices'])[1] if self.has('fastboot') else ''
-        if 'no permissions' in fastboot:
+        for parts in adb:
+            state = {'device': 'android', 'recovery': 'recovery', 'sideload': 'recovery',
+                     'unauthorized': 'unauthorized'}.get(parts[1].strip())
+            if state:
+                return state
+        listed = self.run('fastboot', ['devices'])[1] if self.has('fastboot') else ''
+        fb = [line.split() for line in listed.splitlines() if len(line.split()) >= 2]
+        if self.serial:
+            fb = [parts for parts in fb if parts[0] == self.serial]
+        if any('permissions' in ' '.join(parts) for parts in fb):
             return 'noperm'
-        in_fastboot = [line.split()[0] for line in fastboot.splitlines()
-                       if line.split()[1:2] == ['fastboot'] and (not self.serial or line.split()[0] == self.serial)]
-        if len(rows) + len(in_fastboot) > 1:
-            return 'many'
-        for parts in rows:
-            return {'device': 'android', 'recovery': 'recovery', 'sideload': 'recovery',
-                    'unauthorized': 'unauthorized'}.get(parts[1].strip(), 'absent')
-        if in_fastboot:
+        if any(parts[1:2] == ['fastboot'] for parts in fb):
             if self.getvar('product') == 'xnuloader':
                 return 'loader'
             return 'fastbootd' if self.getvar('is-userspace') == 'yes' else 'fastboot'
@@ -149,6 +145,4 @@ HELP = {
     'fastbootd': 'The phone is in Android\'s fastbootd, which cannot boot an image: "fastboot reboot bootloader".',
     'recovery': 'The phone is in recovery: reboot it to Android.',
     'loader': 'The phone is in HakiOS\'s resident loader: "fastboot reboot" brings Android back.',
-    'many': 'More than one phone is plugged in: say which with -s SERIAL ("adb devices" and "fastboot devices" list '
-            'them).',
 }

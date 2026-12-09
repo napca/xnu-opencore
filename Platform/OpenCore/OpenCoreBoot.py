@@ -10,92 +10,13 @@ kernel. No Mu-Silicium, nothing per phone, nothing written to the phone: a resta
 from __future__ import annotations
 
 import time
-import zlib
 from pathlib import Path
 
-from Library import OcAvbLib, OcBootImageLib, OcDuetLib
+from Library import OcBootImageLib, OcDuetLib
 from Library import OcConfigurationLib as C
 from Library.OcAdbLib import HELP, Device
 
 from .OpenCoreUi import Stop, say, yes
-
-
-def size_text(n: int) -> str:
-    """N bytes said as people read it: 512 bytes, 37 KiB, 96 MiB."""
-    if n < 1024:
-        return f'{n} bytes'
-    if n < 1 << 20:
-        return f'{n / 1024:.0f} KiB'
-    return f'{n / (1 << 20):.1f} MiB'.replace('.0 MiB', ' MiB')
-
-
-def _duet_lines(inner: bytes) -> list[str]:
-    """OpenDuet's config block and the payload behind it, as describe says them."""
-    (_, version, payload_at, base, room, fb, width, height, stride, bpp, uart,
-     flags, epoch) = OcDuetLib.CONFIG.unpack_from(inner, OcDuetLib.CONFIG_AT)
-    lines = [f'OpenDuet config v{version}: payload at +{payload_at:#x} to {base:#x} (room {size_text(room)}), '
-             + (f'screen {width}x{height} stride {stride} at {fb:#x}' if fb else 'no screen given (no GOP: Booter > Loader > FramebufferBase and UEFI > Output)')
-             + (f', UART {uart:#x}' if uart else ''),
-             'clock: ' + (time.strftime('%Y-%m-%d %H:%M:%S UTC, when it was packed', time.gmtime(epoch)) if epoch
-                          else 'none (GetTime unsupported)')]
-    if payload_at:
-        try:
-            for name, data in OcBootImageLib.payload_entries(inner[payload_at:]):
-                shown = data.rstrip(b'\0').decode(errors='replace') if name in ('cmdline', 'usb') else size_text(len(data))
-                lines.append(f'  {name:12} {shown}')
-        except OcBootImageLib.ImageError as error:
-            lines.append(f'  payload: {error}')
-    return lines
-
-
-def describe(image: bytes) -> list[str]:
-    """What a boot image holds, line by line: its header, OpenDuet's config and payload (or what the kernel is, for a
-    stock image), the device trees, the AVB footer (opencore info boot.img)."""
-    h = OcBootImageLib.header_of(image)
-    lines = [f'header v{h["version"]}, page {h["page"]}, kernel {size_text(h["kernel_size"])}, '
-             f'ramdisk {size_text(h["ramdisk_size"])}, {size_text(len(image))} in all',
-             f'os_version {h["os_version"]:#x} ({OcBootImageLib.os_version_text(h["os_version"]) or "none"}), '
-             f'cmdline "{h["cmdline"]}"']
-    kernel = image[h['page']:h['page'] + h['kernel_size']]
-    trees = b''
-    inner = kernel
-    if kernel[:2] == b'\x1f\x8b':
-        inflate = zlib.decompressobj(31)
-        try:
-            inner = inflate.decompress(kernel)
-            trees = inflate.unused_data
-        except zlib.error as error:
-            lines.append(f'the kernel does not inflate: {error}')
-    if inner[OcDuetLib.CONFIG_AT:OcDuetLib.CONFIG_AT + 4] == b'ODCF':
-        lines += _duet_lines(inner)
-    elif inner[56:60] == b'ARMd':
-        # (a stock image: Linux's arm64 Image, its trees after it when they are appended)
-        lines.append('kernel: an arm64 Linux image, not OpenDuet (a stock boot image)')
-        trees = trees or OcBootImageLib.stock_dtbs(image)
-    elif kernel:
-        lines.append('kernel: not OpenDuet, not an arm64 Linux image')
-    else:
-        lines.append('kernel: none (a header 3 or 4 image with its kernel elsewhere)')
-    if h['version'] == 2:
-        trees = OcBootImageLib.stock_dtbs(image)
-    count = 0
-    at = trees.find(OcBootImageLib.DTB_MAGIC)
-    while 0 <= at < len(trees) - 8:
-        count += 1
-        at = trees.find(OcBootImageLib.DTB_MAGIC, at + int.from_bytes(trees[at + 4:at + 8], 'big'))
-    lines.append(f'device trees: {count} ({size_text(len(trees))})' if count else
-                 'device trees: none' + (' (vendor_boot\'s)' if h['version'] >= 3 else ''))
-    try:
-        footer = OcAvbLib.read_footer(image)
-    except OcAvbLib.AvbError as error:
-        return lines + [f'AVB footer: not readable ({error})']
-    if footer:
-        lines.append(f'AVB footer: partition {size_text(footer["partition_size"])}, image {size_text(footer["image_size"])}')
-        lines += [f'  {k} = {v}' for k, v in footer['properties'].items()]
-        lines += [f'  kernel cmdline: {c}' for c in footer['kernel_cmdline']]
-    else:
-        lines.append('AVB footer: none')
-    return lines
 
 
 def payload_of(efi: Path, extra_args: list[str] | None = None, with_loader: bool = True) -> bytes:
@@ -108,7 +29,11 @@ def payload_of(efi: Path, extra_args: list[str] | None = None, with_loader: bool
     entries = ([('loader.efi', (efi / config['Booter']['Loader']['Path']).read_bytes())] if with_loader else []) + \
         [('kernel', (efi / kernel['Path']).read_bytes())]
     ramdisk = C.ramdisk_of(efi, config)
-    if ramdisk is not None:
+    boot_image = efi / kernel.get('BootImage', C.DARWIN_BOOT)
+    if ramdisk is not None and ramdisk == efi / kernel['RootImage'] and boot_image.is_file():
+        entries.append(('ramdisk', boot_image.read_bytes()))
+        entries.append(('ramdisk1', ramdisk.read_bytes()))
+    elif ramdisk is not None:
         entries.append(('ramdisk', ramdisk.read_bytes()))
     if ramdisk is not None and ramdisk == efi / kernel['RootImage'] and (efi / kernel['Identity']).is_file():
         entries.append(('identity', (efi / kernel['Identity']).read_bytes()))
@@ -131,13 +56,8 @@ def image_of(efi: Path, payload_blob: bytes, out: Path) -> Path:
         dtb = efi / uefi['DeviceTree']
         image = OcDuetLib.boot_image((efi / uefi['Driver']).read_bytes(), payload_blob,
                                      dtb.read_bytes() if dtb.is_file() else b'', fb,
-                                     config['Booter']['Fastboot']['HeaderVersion'], uefi['PayloadBase'],
-                                     config['Booter']['Fastboot']['OsVersion'], config['Booter']['Fastboot']['Cmdline'],
-                                     config['Booter']['Fastboot']['PageSize'])
-        avb = config['Booter']['Fastboot']['Avb']
-        if avb['Footer']:
-            image = OcAvbLib.hash_footer(image, avb['PartitionSize'], avb['Properties'], avb['KernelCmdline'])
-    except (OcDuetLib.DuetError, OcAvbLib.AvbError, OcBootImageLib.ImageError) as error:
+                                     config['Booter']['Fastboot']['HeaderVersion'], uefi['PayloadBase'])
+    except OcDuetLib.DuetError as error:
         raise Stop(str(error))
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(image)
@@ -177,27 +97,10 @@ def to_bootloader(device: Device, product: str):
     if state != 'fastboot':
         raise Stop(HELP.get(state, f'the phone is {state}, not in its bootloader'))
     said = device.getvar('product')
-    names = [n.strip() for n in product.split(',') if n.strip()]
-    if said not in names:
-        raise Stop(f'This phone says it is "{said}", the EFI is for "{product}": nothing was started. If it is the same '
-                   f'phone under its bootloader\'s own name, add it: Booter > Fastboot > Product "{product},{said}"')
-    unlocked = device.getvar('unlocked').lower()
-    if unlocked in ('no', 'false', '0'):
+    if said != product:
+        raise Stop(f'This phone says it is "{said}", the EFI is for "{product}": nothing was started')
+    if device.getvar('unlocked') != 'yes':
         raise Stop('The bootloader is locked: fastboot boot needs it unlocked')
-    if not unlocked:
-        say('  the bootloader does not say whether it is unlocked; trying')
-
-
-def fits(device: Device, image: Path):
-    """Stop before sending an image larger than the bootloader takes in one go (fastboot boot does not split it)."""
-    said = device.getvar('max-download-size')
-    try:
-        limit = int(said, 0)
-    except ValueError:
-        return
-    if limit and image.stat().st_size > limit:
-        raise Stop(f'{image.name} is {image.stat().st_size >> 20} MiB; this bootloader takes {limit >> 20} MiB at most. '
-                   'Booter > Fastboot > Avb > PartitionSize 0 makes the image no larger than it needs to be')
 
 
 def fastboot(device: Device, args: list[str], timeout: int = 60, what: str = '') -> str:
@@ -219,7 +122,6 @@ def boot(device: Device, efi: Path, ask, secs: int | None = None) -> int:
         say('Nothing was started.')
         return 0
     to_bootloader(device, product)
-    fits(device, image)
     fastboot(device, ['boot', str(image)], 120, 'fastboot boot')
     say('Sent. The phone runs from RAM: the loader\'s frame, then the kernel\'s log. A reboot brings Android back.')
     if secs:
@@ -244,7 +146,6 @@ def run_resident(device: Device, efi: Path, secs: int, log: Path) -> tuple[str, 
     payload.write_bytes(payload_of(efi, [f'loader_return_after={secs}', f'epoch={int(time.time())}'], with_loader=False))
     to_bootloader(device, config['Booter']['Fastboot']['Product'])
     say('  starting the loader')
-    fits(device, resident)
     fastboot(device, ['boot', str(resident)], 120, 'fastboot boot')
     wait_for_loader(device, 'The loader did not come up on USB: this UEFI may not give it a USB device (--via logdump, '
                             'root in Android). Hold power 15 s for Android.')
@@ -252,7 +153,6 @@ def run_resident(device: Device, efi: Path, secs: int, log: Path) -> tuple[str, 
     name = config['PlatformInfo']['Phone']['Codename']
     if said and said != name:
         say(f'  warning: the loader took the phone for "{said}", not "{name}"')
-    fits(device, payload)                               # (the loader's own limit, now)
     fastboot(device, ['stage', str(payload)], 300, 'sending the kernel')
     fastboot(device, ['oem', 'run'], 30, 'starting the kernel')
     say(f'  the kernel runs; it comes back in {secs} s')
@@ -314,12 +214,8 @@ def fetch_logdump(device: Device) -> str:
 
 
 def keep_log(text: str, out: Path, stem: str = 'logdump') -> Path:
-    """TEXT kept in OUT as STEM-date-time.log; a second log in the same second gets -2, -3, ..."""
     out.mkdir(parents=True, exist_ok=True)
-    base = time.strftime(f'{stem}-%Y%m%d-%H%M%S')
-    log, n = out / f'{base}.log', 2
-    while log.exists():
-        log, n = out / f'{base}-{n}.log', n + 1
+    log = out / time.strftime(f'{stem}-%Y%m%d-%H%M%S.log')
     log.write_text(text)
     return log
 
